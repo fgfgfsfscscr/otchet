@@ -2,22 +2,28 @@
 """Сборка отчёта по практике в один файл .docx.
 
 Берёт Markdown-файлы из папки report/ (в алфавитном порядке — поэтому имена
-начинаются с цифр) и собирает из них документ с оформлением по ГОСТ 7.32-2017:
+начинаются с цифр) и собирает из них документ, оформленный по требованиям
+КНИТУ-КАИ (шаблон отчёта по практике) и ГОСТ 7.32-2017:
 
-  * формат A4;
+  * лист A4, печать на одной стороне;
   * поля: левое 30 мм, правое 15 мм, верхнее и нижнее 20 мм;
-  * шрифт Times New Roman 14 пт;
+  * шрифт Times New Roman 14 пт, чёрный;
   * междустрочный интервал 1,5;
   * абзацный отступ 1,25 см, выравнивание по ширине;
+  * полужирный — только для заголовков, курсив — для терминов и пометок;
   * нумерация страниц внизу по центру, титульный лист не нумеруется.
 
-Поддерживается: заголовки (#, ##, ###), обычные абзацы, списки (-, *),
-нумерованные пункты (1.), таблицы (| a | b |), картинки (![подпись](путь)),
-цитаты и пометки (> ...), выделение (**жирный**, *курсив*, `моноширинный`).
+Заголовки Markdown (#, ##, ###) становятся стилями Word «Заголовок 1–3»,
+поэтому содержание собирается в Word автоматически.
+
+Поддерживается: заголовки, абзацы, списки (-, *), нумерованные пункты (1.),
+таблицы (| a | b |), рисунки (![подпись](путь)), пометки (> ...),
+выделение (**жирный**, *курсив*, `моноширинный`), команда [[СОДЕРЖАНИЕ]]
+для вставки автособираемого содержания.
 
 Запуск:
-    python scripts/build_docx.py                # собрать всё из report/
-    python scripts/build_docx.py --out мой.docx # свой путь для результата
+    python scripts/build_docx.py                 # собрать всё из report/
+    python scripts/build_docx.py --out мой.docx  # свой путь для результата
 """
 
 from __future__ import annotations
@@ -30,10 +36,10 @@ from pathlib import Path
 try:
     from docx import Document
     from docx.enum.table import WD_TABLE_ALIGNMENT
-    from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
-    from docx.shared import Mm, Pt
+    from docx.shared import Mm, Pt, RGBColor
 except ImportError:  # pragma: no cover - подсказка вместо трейсбека
     sys.exit(
         "Не найдена библиотека python-docx.\n"
@@ -46,12 +52,11 @@ BUILD_DIR = ROOT / "build"
 
 FONT_NAME = "Times New Roman"
 FONT_SIZE = Pt(14)
+TABLE_FONT_SIZE = Pt(12)
 INDENT_MM = Mm(12.5)  # абзацный отступ 1,25 см
 
 IMAGE_RE = re.compile(r"^!\[(?P<caption>[^\]]*)]\((?P<path>[^)]+)\)\s*$")
-BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
-ITALIC_RE = re.compile(r"(?<!\*)\*([^*]+)\*(?!\*)")
-CODE_RE = re.compile(r"`([^`]+)`")
+NO_BREAK_MARKER = "<!-- без разрыва -->"
 
 
 # ---------------------------------------------------------------- оформление
@@ -60,9 +65,57 @@ def _set_font(run, *, bold=False, italic=False, size=FONT_SIZE, name=FONT_NAME):
     run.font.size = size
     run.bold = bold
     run.italic = italic
+    run.font.color.rgb = RGBColor(0, 0, 0)
     # чтобы кириллица тоже шла нужным шрифтом
-    run._element.rPr.rFonts.set(qn("w:eastAsia"), name)
-    run._element.rPr.rFonts.set(qn("w:cs"), name)
+    rpr = run._element.get_or_add_rPr()
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        rfonts = OxmlElement("w:rFonts")
+        rpr.append(rfonts)
+    rfonts.set(qn("w:ascii"), name)
+    rfonts.set(qn("w:hAnsi"), name)
+    rfonts.set(qn("w:eastAsia"), name)
+    rfonts.set(qn("w:cs"), name)
+
+
+def _style_font(style, size=FONT_SIZE, bold=False):
+    style.font.name = FONT_NAME
+    style.font.size = size
+    style.font.bold = bold
+    style.font.italic = False
+    style.font.color.rgb = RGBColor(0, 0, 0)
+    rpr = style.element.get_or_add_rPr()
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        rfonts = OxmlElement("w:rFonts")
+        rpr.append(rfonts)
+    for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
+        rfonts.set(qn(attr), FONT_NAME)
+
+
+def _setup_styles(doc):
+    """Базовый стиль и заголовки 1–3 по требованиям отчёта."""
+    normal = doc.styles["Normal"]
+    _style_font(normal)
+    pf = normal.paragraph_format
+    pf.line_spacing = 1.5
+    pf.space_before = Pt(0)
+    pf.space_after = Pt(0)
+
+    for level, align, before, after in (
+        (1, WD_ALIGN_PARAGRAPH.CENTER, Pt(0), Pt(12)),
+        (2, WD_ALIGN_PARAGRAPH.LEFT, Pt(12), Pt(6)),
+        (3, WD_ALIGN_PARAGRAPH.LEFT, Pt(6), Pt(3)),
+    ):
+        style = doc.styles[f"Heading {level}"]
+        _style_font(style, bold=True)
+        spf = style.paragraph_format
+        spf.line_spacing = 1.5
+        spf.alignment = align
+        spf.space_before = before
+        spf.space_after = after
+        spf.first_line_indent = Mm(0) if level == 1 else INDENT_MM
+        spf.keep_with_next = True
 
 
 def _setup_page(doc):
@@ -74,7 +127,7 @@ def _setup_page(doc):
         section.right_margin = Mm(15)
         section.top_margin = Mm(20)
         section.bottom_margin = Mm(20)
-        # титульный лист не нумеруем
+        # номер на титульном листе не ставится
         section.different_first_page_header_footer = True
 
         footer_p = section.footer.paragraphs[0]
@@ -82,86 +135,91 @@ def _setup_page(doc):
         _add_page_number(footer_p)
 
 
-def _add_page_number(paragraph):
-    """Вставляет в абзац поле PAGE (номер страницы)."""
+def _add_field(paragraph, instruction, placeholder=""):
+    """Вставляет поле Word (например PAGE или TOC)."""
     run = paragraph.add_run()
     _set_font(run)
-    fld_begin = OxmlElement("w:fldChar")
-    fld_begin.set(qn("w:fldCharType"), "begin")
+    begin = OxmlElement("w:fldChar")
+    begin.set(qn("w:fldCharType"), "begin")
     instr = OxmlElement("w:instrText")
     instr.set(qn("xml:space"), "preserve")
-    instr.text = "PAGE"
-    fld_end = OxmlElement("w:fldChar")
-    fld_end.set(qn("w:fldCharType"), "end")
-    run._r.append(fld_begin)
+    instr.text = instruction
+    separate = OxmlElement("w:fldChar")
+    separate.set(qn("w:fldCharType"), "separate")
+    end = OxmlElement("w:fldChar")
+    end.set(qn("w:fldCharType"), "end")
+
+    run._r.append(begin)
     run._r.append(instr)
-    run._r.append(fld_end)
+    run._r.append(separate)
+    if placeholder:
+        text_run = paragraph.add_run(placeholder)
+        _set_font(text_run)
+    end_run = paragraph.add_run()
+    _set_font(end_run)
+    end_run._r.append(end)
+    return paragraph
 
 
-def _setup_base_style(doc):
-    style = doc.styles["Normal"]
-    style.font.name = FONT_NAME
-    style.font.size = FONT_SIZE
-    style.element.rPr.rFonts.set(qn("w:eastAsia"), FONT_NAME)
-    style.element.rPr.rFonts.set(qn("w:cs"), FONT_NAME)
-    pf = style.paragraph_format
-    pf.line_spacing = 1.5
-    pf.space_before = Pt(0)
-    pf.space_after = Pt(0)
+def _add_page_number(paragraph):
+    _add_field(paragraph, "PAGE")
+
+
+def _add_toc(doc):
+    """Автособираемое содержание: в Word — «Обновить поле» (F9)."""
+    p = doc.add_paragraph()
+    p.paragraph_format.line_spacing = 1.5
+    _add_field(
+        p,
+        'TOC \\o "1-3" \\h \\z \\u',
+        placeholder="Содержание будет собрано автоматически: "
+                    "нажмите правой кнопкой и выберите «Обновить поле».",
+    )
+
+
+def _ask_word_to_update_fields(doc):
+    settings = doc.settings.element
+    update = OxmlElement("w:updateFields")
+    update.set(qn("w:val"), "true")
+    settings.append(update)
 
 
 # ------------------------------------------------------------ разбор Markdown
-def _add_rich_text(paragraph, text):
+def _add_rich_text(paragraph, text, *, bold=False, italic=False, size=FONT_SIZE):
     """Раскладывает строку с **жирным**, *курсивом* и `кодом` по ранам."""
     tokens = re.split(r"(\*\*.+?\*\*|\*[^*]+\*|`[^`]+`)", text)
     for token in tokens:
         if not token:
             continue
         if token.startswith("**") and token.endswith("**"):
-            run = paragraph.add_run(token[2:-2])
-            _set_font(run, bold=True)
+            _set_font(paragraph.add_run(token[2:-2]), bold=True, italic=italic, size=size)
         elif token.startswith("*") and token.endswith("*"):
-            run = paragraph.add_run(token[1:-1])
-            _set_font(run, italic=True)
+            _set_font(paragraph.add_run(token[1:-1]), bold=bold, italic=True, size=size)
         elif token.startswith("`") and token.endswith("`"):
-            run = paragraph.add_run(token[1:-1])
-            _set_font(run, name="Courier New")
+            _set_font(paragraph.add_run(token[1:-1]), bold=bold, italic=italic,
+                      size=size, name="Courier New")
         else:
-            run = paragraph.add_run(token)
-            _set_font(run)
+            _set_font(paragraph.add_run(token), bold=bold, italic=italic, size=size)
 
 
 def _body_paragraph(doc, text, *, indent=True, align=WD_ALIGN_PARAGRAPH.JUSTIFY,
-                    italic=False):
+                    italic=False, bold=False):
     p = doc.add_paragraph()
     p.alignment = align
+    p.paragraph_format.line_spacing = 1.5
     if indent:
         p.paragraph_format.first_line_indent = INDENT_MM
-    if italic:
-        run = p.add_run(text)
-        _set_font(run, italic=True)
-    else:
-        _add_rich_text(p, text)
+    _add_rich_text(p, text, bold=bold, italic=italic)
     return p
 
 
 def _add_heading(doc, text, level):
-    p = doc.add_paragraph()
+    """Заголовок стиля Word — попадает в автоматическое содержание."""
+    p = doc.add_paragraph(style=f"Heading {level}")
     if level == 1:
-        # заголовок раздела — по центру, прописными, как в ГОСТ
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        p.paragraph_format.space_before = Pt(12)
-        p.paragraph_format.space_after = Pt(6)
-        run = p.add_run(text.upper())
-        _set_font(run, bold=True)
+        _set_font(p.add_run(text.upper()), bold=True)
     else:
-        # подзаголовки — с абзацного отступа, обычным регистром
-        p.paragraph_format.first_line_indent = INDENT_MM
-        p.paragraph_format.space_before = Pt(6)
-        p.paragraph_format.space_after = Pt(3)
-        run = p.add_run(text)
-        _set_font(run, bold=True)
-    p.paragraph_format.keep_with_next = True
+        _set_font(p.add_run(text), bold=True)
     return p
 
 
@@ -169,90 +227,142 @@ def _add_table(doc, rows):
     table = doc.add_table(rows=0, cols=len(rows[0]))
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    for row_cells in rows:
+    for index, row_cells in enumerate(rows):
         cells = table.add_row().cells
         for cell, value in zip(cells, row_cells):
-            cell.paragraphs[0].text = ""
             paragraph = cell.paragraphs[0]
+            paragraph.text = ""
             paragraph.paragraph_format.line_spacing = 1.0
+            paragraph.paragraph_format.space_before = Pt(2)
+            paragraph.paragraph_format.space_after = Pt(2)
             paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            run = paragraph.add_run(value)
-            _set_font(run, size=Pt(12), bold=(row_cells is rows[0]))
-    _body_paragraph(doc, "", indent=False)  # отбивка после таблицы
+            _add_rich_text(paragraph, value, size=TABLE_FONT_SIZE, bold=(index == 0))
+    spacer = doc.add_paragraph()
+    spacer.paragraph_format.line_spacing = 1.5
 
 
 def _add_image(doc, path: Path, caption: str):
     if not path.is_file():
-        _body_paragraph(doc, f"[не найден файл изображения: {path}]", indent=False)
+        _body_paragraph(doc, f"[не найден файл изображения: {path.name}]", indent=False)
         return
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p.paragraph_format.line_spacing = 1.0
     p.add_run().add_picture(str(path), width=Mm(150))
     if caption:
         c = doc.add_paragraph()
         c.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = c.add_run(caption)
-        _set_font(run, size=Pt(12))
+        c.paragraph_format.line_spacing = 1.5
+        _add_rich_text(c, caption, size=TABLE_FONT_SIZE)
 
 
-def _parse_table(lines, start):
-    """Собирает подряд идущие строки вида | a | b | в список строк."""
+def _parse_table(block):
+    """Строки вида | a | b | — в список строк таблицы."""
     rows = []
-    i = start
-    while i < len(lines) and lines[i].strip().startswith("|"):
-        raw = lines[i].strip().strip("|")
+    for line in block:
+        raw = line.strip().strip("|")
         cells = [c.strip() for c in raw.split("|")]
         # строка-разделитель |---|---| пропускается
         if not all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
             rows.append(cells)
-        i += 1
-    return rows, i
+    return rows
+
+
+def _split_blocks(text: str):
+    """Делит текст на блоки, разделённые пустыми строками."""
+    blocks, current = [], []
+    for line in text.splitlines():
+        if line.strip():
+            current.append(line.rstrip())
+        elif current:
+            blocks.append(current)
+            current = []
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def _join(block):
+    """Склеивает перенесённые строки в один абзац."""
+    return " ".join(part.strip() for part in block).strip()
 
 
 def render_markdown(doc, text: str, base_dir: Path):
-    lines = text.splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i].rstrip()
-        stripped = line.strip()
+    """Превращает Markdown-текст в абзацы, заголовки, таблицы и рисунки."""
+    for block in _split_blocks(text):
+        first = block[0].strip()
 
-        if not stripped:
-            i += 1
+        if first in ("---", "***"):
             continue
 
-        if stripped in ("---", "***"):
-            i += 1
+        if first == "[[СОДЕРЖАНИЕ]]":
+            _add_toc(doc)
             continue
 
-        if stripped.startswith("|"):
-            rows, i = _parse_table(lines, i)
+        if first.startswith("|"):
+            rows = _parse_table(block)
             if rows:
                 _add_table(doc, rows)
             continue
 
-        if match := IMAGE_RE.match(stripped):
+        if (match := IMAGE_RE.match(first)):
             image_path = Path(match["path"])
             if not image_path.is_absolute():
                 image_path = (base_dir / image_path).resolve()
             _add_image(doc, image_path, match["caption"])
-            i += 1
             continue
 
-        if stripped.startswith("### "):
-            _add_heading(doc, stripped[4:], 3)
-        elif stripped.startswith("## "):
-            _add_heading(doc, stripped[3:], 2)
-        elif stripped.startswith("# "):
-            _add_heading(doc, stripped[2:], 1)
-        elif stripped.startswith("> "):
-            _body_paragraph(doc, stripped[2:], indent=False, italic=True)
-        elif re.match(r"^[-*]\s+", stripped):
-            _body_paragraph(doc, "• " + re.sub(r"^[-*]\s+", "", stripped))
-        elif re.match(r"^\d+[.)]\s+", stripped):
-            _body_paragraph(doc, stripped)
+        for prefix, level in (("### ", 3), ("## ", 2), ("# ", 1)):
+            if first.startswith(prefix):
+                title = _join([first[len(prefix):]] + block[1:])
+                _add_heading(doc, title, level)
+                break
         else:
-            _body_paragraph(doc, stripped)
-        i += 1
+            level = None
+        if level:
+            continue
+
+        if first.startswith("::центр::") or first.startswith("::справа::"):
+            align = (WD_ALIGN_PARAGRAPH.CENTER if first.startswith("::центр::")
+                     else WD_ALIGN_PARAGRAPH.RIGHT)
+            cleaned = [re.sub(r"^::(центр|справа)::", "", line.strip())
+                       for line in block]
+            _body_paragraph(doc, _join(cleaned), indent=False, align=align)
+            continue
+
+        if first.startswith(">"):
+            cleaned = [re.sub(r"^>\s*", "", line.strip()) for line in block]
+            _body_paragraph(doc, _join(cleaned), indent=False, italic=True)
+            continue
+
+        if re.match(r"^[-*]\s+", first) or re.match(r"^\d+[.)]\s+", first):
+            # каждый пункт списка — свой абзац, переносы внутри склеиваем
+            items, current = [], []
+            for line in block:
+                stripped = line.strip()
+                if re.match(r"^[-*]\s+", stripped) or re.match(r"^\d+[.)]\s+", stripped):
+                    if current:
+                        items.append(current)
+                    current = [stripped]
+                else:
+                    current.append(stripped)
+            if current:
+                items.append(current)
+            for item in items:
+                joined = _join(item)
+                if re.match(r"^[-*]\s+", joined):
+                    joined = "• " + re.sub(r"^[-*]\s+", "", joined)
+                _body_paragraph(doc, joined)
+            continue
+
+        joined = _join(block)
+        if re.match(r"^\*?(Рисунок|Таблица)\s+\d", joined):
+            # подпись к иллюстрации или таблице — по центру, без отступа
+            _body_paragraph(doc, joined, indent=False,
+                            align=WD_ALIGN_PARAGRAPH.CENTER)
+            continue
+
+        _body_paragraph(doc, joined)
 
 
 # -------------------------------------------------------------------- сборка
@@ -266,12 +376,16 @@ def collect_files(source_dir: Path) -> list[Path]:
 
 def build(files: list[Path], output: Path) -> Path:
     doc = Document()
-    _setup_base_style(doc)
+    _setup_styles(doc)
     _setup_page(doc)
+    _ask_word_to_update_fields(doc)
 
-    for number, path in enumerate(files):
+    for path in files:
         text = path.read_text(encoding="utf-8")
-        if number:
+        no_break = text.lstrip().startswith(NO_BREAK_MARKER)
+        if no_break:
+            text = text.replace(NO_BREAK_MARKER, "", 1)
+        if doc.paragraphs and not no_break:
             doc.add_page_break()
         render_markdown(doc, text, path.parent)
 
@@ -299,6 +413,8 @@ def main() -> int:
     for path in files:
         print(f"  • {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}")
     print(f"\nГотовый файл: {output}")
+    print("Содержание: откройте файл в Word и обновите поле (правая кнопка → "
+          "«Обновить поле»).")
     return 0
 
 
