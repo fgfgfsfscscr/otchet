@@ -55,8 +55,13 @@ FONT_SIZE = Pt(14)
 TABLE_FONT_SIZE = Pt(12)
 INDENT_MM = Mm(12.5)  # абзацный отступ 1,25 см
 
-IMAGE_RE = re.compile(r"^!\[(?P<caption>[^\]]*)]\((?P<path>[^)]+)\)\s*$")
+# рисунок: ![](путь), ![80](путь) или ![](80)(путь) — число задаёт ширину в мм
+IMAGE_RE = re.compile(
+    r"^!\[(?P<caption>[^\]]*)\]\s*(?:\((?P<width>\d+(?:[.,]\d+)?)\)\s*)?"
+    r"\((?P<path>[^)]+)\)\s*$"
+)
 NO_BREAK_MARKER = "<!-- без разрыва -->"
+DEFAULT_IMAGE_WIDTH_MM = 115.0  # ширина рисунка по умолчанию
 
 
 # ---------------------------------------------------------------- оформление
@@ -223,13 +228,31 @@ def _add_heading(doc, text, level):
     return p
 
 
+def _column_widths_mm(rows):
+    """Ширины колонок пропорционально длине текста в них, но не уже 14 мм."""
+    cols = max(len(r) for r in rows)
+    weights = []
+    for c in range(cols):
+        lengths = [len(r[c]) for r in rows if c < len(r)]
+        # средняя и максимальная длина: короткие колонки не сжимаем в ноль
+        avg = sum(lengths) / len(lengths) if lengths else 1
+        weights.append(max(6.0, (avg + max(lengths, default=0)) / 2))
+    total = sum(weights)
+    min_width = 14.0
+    free = TEXT_WIDTH_MM - min_width * cols
+    return [min_width + free * w / total for w in weights]
+
+
 def _add_table(doc, rows):
     table = doc.add_table(rows=0, cols=len(rows[0]))
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    table.autofit = False
+    widths = _column_widths_mm(rows)
     for index, row_cells in enumerate(rows):
         cells = table.add_row().cells
-        for cell, value in zip(cells, row_cells):
+        for col, (cell, value) in enumerate(zip(cells, row_cells)):
+            cell.width = Mm(widths[min(col, len(widths) - 1)])
             paragraph = cell.paragraphs[0]
             paragraph.text = ""
             paragraph.paragraph_format.line_spacing = 1.0
@@ -241,14 +264,25 @@ def _add_table(doc, rows):
     spacer.paragraph_format.line_spacing = 1.5
 
 
-def _add_image(doc, path: Path, caption: str):
+def _image_width_mm(match) -> float:
+    """Ширина рисунка в мм: из записи ![](80)(путь) или ![80](путь)."""
+    groups = match.groupdict()
+    raw = (groups.get("width") or groups.get("caption") or "").strip().replace(",", ".")
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_IMAGE_WIDTH_MM
+    return value if 20.0 <= value <= TEXT_WIDTH_MM else DEFAULT_IMAGE_WIDTH_MM
+
+
+def _add_image(doc, path: Path, caption: str, width_mm: float = DEFAULT_IMAGE_WIDTH_MM):
     if not path.is_file():
         _body_paragraph(doc, f"[не найден файл изображения: {path.name}]", indent=False)
         return
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p.paragraph_format.line_spacing = 1.0
-    p.add_run().add_picture(str(path), width=Mm(150))
+    p.add_run().add_picture(str(path), width=Mm(width_mm))
     if caption:
         c = doc.add_paragraph()
         c.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -309,7 +343,7 @@ def render_markdown(doc, text: str, base_dir: Path):
             image_path = Path(match["path"])
             if not image_path.is_absolute():
                 image_path = (base_dir / image_path).resolve()
-            _add_image(doc, image_path, match["caption"])
+            _add_image(doc, image_path, "", _image_width_mm(match))
             continue
 
         for prefix, level in (("### ", 3), ("## ", 2), ("# ", 1)):
@@ -394,6 +428,102 @@ def build(files: list[Path], output: Path) -> Path:
     return output
 
 
+# ------------------------------------------------------- оценка объёма отчёта
+# Геометрия листа по требованиям отчёта: A4, поля 30/15/20/20 мм.
+TEXT_WIDTH_MM = 165.0    # 210 − 30 − 15
+TEXT_HEIGHT_MM = 257.0   # 297 − 20 − 20
+CHARS_PER_PAGE = 1800.0  # норма нормоконтроля: знаков с пробелами на лист
+LINE_HEIGHT_MM = 7.4     # Times New Roman 14 пт, полуторный интервал (21 пт)
+
+
+def _image_height_mm(path: Path, width_mm: float = DEFAULT_IMAGE_WIDTH_MM) -> float:
+    """Высота рисунка на листе по его пропорциям."""
+    try:
+        from docx.image.image import Image as DocxImage
+        with open(path, "rb") as fh:
+            img = DocxImage.from_blob(fh.read())
+        return width_mm * img.height / img.width
+    except Exception:
+        return width_mm * 0.64  # пропорция схем из проекта по умолчанию
+
+
+def _table_height_mm(rows) -> float:
+    """Приблизительная высота таблицы: строки по самой длинной ячейке."""
+    if not rows:
+        return 0.0
+    widths = _column_widths_mm(rows)
+    height = 3.0
+    for row in rows:
+        lines = 1
+        for col, cell in enumerate(row):
+            width = widths[min(col, len(widths) - 1)]
+            chars_per_line = max(8.0, (width - 4.0) / 1.95)  # 12 пт в таблице
+            lines = max(lines, -(-len(cell) // int(chars_per_line)))
+        height += lines * 5.0 + 1.5
+    return height
+
+
+def _block_height_mm(block, base_dir: Path) -> float:
+    """Высота одного блока разметки на листе, мм."""
+    first = block[0].strip()
+    joined = _join(block)
+
+    if first == "[[СОДЕРЖАНИЕ]]":
+        return 12 * LINE_HEIGHT_MM          # примерный объём содержания
+    if first.startswith("|"):
+        return _table_height_mm(_parse_table(block))
+    if (match := IMAGE_RE.match(first)):
+        img = Path(match["path"])
+        if not img.is_absolute():
+            img = (base_dir / img).resolve()
+        return _image_height_mm(img, _image_width_mm(match)) + 2 * LINE_HEIGHT_MM
+    if first.startswith("### "):
+        return 1.2 * LINE_HEIGHT_MM + 3.0
+    if first.startswith("## "):
+        # подзаголовок обычно умещается в одну строку
+        return (1.0 + len(first) // 60) * LINE_HEIGHT_MM + 6.0
+    if first.startswith("# "):
+        return 1.5 * LINE_HEIGHT_MM + 14.0
+    # абзац: знаки с пробелами плюс абзацный отступ
+    return ((len(joined) + 12) / CHARS_PER_PAGE) * TEXT_HEIGHT_MM + 1.0
+
+
+def estimate_pages(files: list[Path]) -> float:
+    """Оценка числа страниц с учётом разрывов между разделами.
+
+    Файл начинается с нового листа, если в нём нет пометки «без разрыва».
+    """
+    total = 0
+    current = 0.0
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        no_break = text.lstrip().startswith(NO_BREAK_MARKER)
+        if no_break:
+            text = text.replace(NO_BREAK_MARKER, "", 1)
+        if not no_break and current:
+            total += -(-int(current) // int(TEXT_HEIGHT_MM))
+            current = 0.0
+        for block in _split_blocks(text):
+            current += _block_height_mm(block, path.parent)
+    if current:
+        total += -(-int(current) // int(TEXT_HEIGHT_MM))
+    return float(total)
+
+
+def report_by_file(files: list[Path]) -> list[tuple[str, float]]:
+    """Высота каждого файла в миллиметрах — для отладки объёма."""
+    result = []
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        no_break = text.lstrip().startswith(NO_BREAK_MARKER)
+        if no_break:
+            text = text.replace(NO_BREAK_MARKER, "", 1)
+        height = sum(_block_height_mm(b, path.parent) for b in _split_blocks(text))
+        name = path.name + (" (без разрыва)" if no_break else "")
+        result.append((name, height))
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Сборка отчёта в .docx")
     parser.add_argument("--src", default=str(REPORT_DIR),
@@ -412,7 +542,10 @@ def main() -> int:
     print("Собрано из разделов:")
     for path in files:
         print(f"  • {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}")
+    pages = estimate_pages(files)
     print(f"\nГотовый файл: {output}")
+    print(f"Оценка объёма: {pages:.1f} стр. "
+          f"(A4, Times New Roman 14 пт, полуторный интервал, поля 30/15/20/20)")
     print("Содержание: откройте файл в Word и обновите поле (правая кнопка → "
           "«Обновить поле»).")
     return 0
