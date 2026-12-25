@@ -13,13 +13,16 @@
   * полужирный — только для заголовков, курсив — для терминов и пометок;
   * нумерация страниц внизу по центру, титульный лист не нумеруется.
 
-Заголовки Markdown (#, ##, ###) становятся стилями Word «Заголовок 1–3»,
-поэтому содержание собирается в Word автоматически.
+Заголовки Markdown (#, ##, ###) становятся стилями Word «Заголовок 1–3».
+Содержание собирается полем Word, но внутрь поля сразу записаны строки
+с номерами страниц, которые рассчитывает сборщик, — поэтому номера видны
+сразу и не превращаются в единицы в просмотрщиках, не умеющих пересчитывать
+поля. В Word поле остаётся живым и обновляется по правой кнопке мыши.
 
 Поддерживается: заголовки, абзацы, списки (-, *), нумерованные пункты (1.),
 таблицы (| a | b |), рисунки (![подпись](путь)), пометки (> ...),
 выделение (**жирный**, *курсив*, `моноширинный`), команда [[СОДЕРЖАНИЕ]]
-для вставки автособираемого содержания.
+для вставки содержания.
 
 Запуск:
     python scripts/build_docx.py                 # собрать всё из report/
@@ -36,7 +39,11 @@ from pathlib import Path
 try:
     from docx import Document
     from docx.enum.table import WD_TABLE_ALIGNMENT
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.enum.text import (
+        WD_ALIGN_PARAGRAPH,
+        WD_TAB_ALIGNMENT,
+        WD_TAB_LEADER,
+    )
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.shared import Mm, Pt, RGBColor
@@ -172,19 +179,76 @@ def _add_page_number(paragraph):
     _add_field(paragraph, "PAGE")
 
 
-def _add_toc(doc):
-    """Автособираемое содержание: в Word — «Обновить поле» (F9)."""
-    p = doc.add_paragraph()
-    p.paragraph_format.line_spacing = 1.5
-    _add_field(
-        p,
-        'TOC \\o "1-3" \\h \\z \\u',
-        placeholder="Содержание будет собрано автоматически: "
-                    "нажмите правой кнопкой и выберите «Обновить поле».",
-    )
+def _add_toc(doc, entries):
+    """Содержание: поле Word с готовым, уже посчитанным содержимым.
+
+    Внутри поля лежат обычные строки с номерами страниц, которые рассчитал
+    сборщик. Поэтому содержание выглядит правильно сразу — в Word и в любом
+    просмотрщике, который не умеет пересчитывать поля (именно там вместо
+    номеров появлялись единицы). В Word поле остаётся живым: правая кнопка →
+    «Обновить поле» пересоберёт его по фактической разбивке на страницы.
+    """
+    if not entries:
+        return
+    right = Mm(TEXT_WIDTH_MM)
+    lines = []
+    for level, title, page in entries:
+        p = doc.add_paragraph()
+        pf = p.paragraph_format
+        pf.line_spacing = 1.5
+        pf.first_line_indent = Mm(0)          # в содержании отступа нет
+        pf.left_indent = Mm(7 * (level - 1))  # подразделы — со сдвигом
+        pf.space_before = Pt(0)
+        pf.space_after = Pt(0)
+        pf.tab_stops.add_tab_stop(right, WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
+        run = p.add_run(f"{title}\t{page}")
+        _set_font(run)
+        lines.append(p)
+
+    # начало поля — в первом абзаце, конец — в последнем, как пишет сам Word
+    first_p = lines[0]._p
+    head_runs = [
+        _field_run("begin"),
+        _field_run("instr", 'TOC \\o "1-3" \\z \\u'),
+        _field_run("separate"),
+    ]
+    ppr = first_p.find(qn("w:pPr"))
+    where = list(first_p).index(ppr) + 1 if ppr is not None else 0
+    for offset, element in enumerate(head_runs):
+        first_p.insert(where + offset, element)
+
+    tail_run = lines[-1].add_run()
+    _set_font(tail_run)
+    end = OxmlElement("w:fldChar")
+    end.set(qn("w:fldCharType"), "end")
+    tail_run._r.append(end)
+
+
+def _field_run(kind: str, instruction: str = ""):
+    """Отдельный run для начала поля: сначала w:rPr, потом содержимое."""
+    r = OxmlElement("w:r")
+    rpr = OxmlElement("w:rPr")
+    fonts = OxmlElement("w:rFonts")
+    for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
+        fonts.set(qn(attr), FONT_NAME)
+    rpr.append(fonts)
+    size = OxmlElement("w:sz")
+    size.set(qn("w:val"), str(int(FONT_SIZE.pt * 2)))
+    rpr.append(size)
+    r.append(rpr)
+    if kind == "instr":
+        element = OxmlElement("w:instrText")
+        element.set(qn("xml:space"), "preserve")
+        element.text = instruction
+    else:
+        element = OxmlElement("w:fldChar")
+        element.set(qn("w:fldCharType"), kind)
+    r.append(element)
+    return r
 
 
 def _ask_word_to_update_fields(doc):
+    """Просит Word пересчитать поля при открытии — содержание станет точным."""
     settings = doc.settings.element
     update = OxmlElement("w:updateFields")
     update.set(qn("w:val"), "true")
@@ -344,7 +408,7 @@ def _join(block):
     return " ".join(part.strip() for part in block).strip()
 
 
-def render_markdown(doc, text: str, base_dir: Path):
+def render_markdown(doc, text: str, base_dir: Path, toc_entries=()):
     """Превращает Markdown-текст в абзацы, заголовки, таблицы и рисунки."""
     for block in _split_blocks(text):
         first = block[0].strip()
@@ -353,7 +417,7 @@ def render_markdown(doc, text: str, base_dir: Path):
             continue
 
         if first == "[[СОДЕРЖАНИЕ]]":
-            _add_toc(doc)
+            _add_toc(doc, toc_entries)
             continue
 
         if first == FORM_MARKER:
@@ -443,6 +507,7 @@ def build(files: list[Path], output: Path) -> Path:
     _setup_page(doc)
     _ask_word_to_update_fields(doc)
 
+    toc_entries = heading_pages(files)
     for path in files:
         text = path.read_text(encoding="utf-8")
         no_break = text.lstrip().startswith(NO_BREAK_MARKER)
@@ -450,7 +515,7 @@ def build(files: list[Path], output: Path) -> Path:
             text = text.replace(NO_BREAK_MARKER, "", 1)
         if doc.paragraphs and not no_break:
             doc.add_page_break()
-        render_markdown(doc, text, path.parent)
+        render_markdown(doc, text, path.parent, toc_entries)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     doc.save(output)
@@ -498,7 +563,7 @@ def _block_height_mm(block, base_dir: Path) -> float:
     joined = _join(block)
 
     if first == "[[СОДЕРЖАНИЕ]]":
-        return 12 * LINE_HEIGHT_MM          # примерный объём содержания
+        return 11 * LINE_HEIGHT_MM          # одиннадцать строк содержания
     if first == FORM_MARKER:
         return _table_height_mm(_parse_table(block[1:])) * 1.4
     if first.startswith("|"):
@@ -517,6 +582,46 @@ def _block_height_mm(block, base_dir: Path) -> float:
         return 1.5 * LINE_HEIGHT_MM + 14.0
     # абзац: знаки с пробелами плюс абзацный отступ
     return ((len(joined) + 12) / CHARS_PER_PAGE) * TEXT_HEIGHT_MM + 1.0
+
+
+def heading_pages(files: list[Path]) -> list[tuple[int, str, int]]:
+    """На какой странице начинается каждый заголовок.
+
+    Считает по той же модели, что и estimate_pages(): файл без пометки
+    «без разрыва» начинается с нового листа, внутри листа блоки идут
+    подряд, пока не наберётся TEXT_HEIGHT_MM. Титульный лист — страница 1,
+    хотя номер на нём не печатается.
+    """
+    entries: list[tuple[int, str, int]] = []
+    page = 1          # лист, на котором начинается текущий файл
+    height = 0.0      # сколько на нём уже занято, мм
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        no_break = text.lstrip().startswith(NO_BREAK_MARKER)
+        if no_break:
+            text = text.replace(NO_BREAK_MARKER, "", 1)
+        if not no_break and height:
+            page += -(-int(height) // int(TEXT_HEIGHT_MM))
+            height = 0.0
+        for block in _split_blocks(text):
+            first = block[0].strip()
+            level = 0
+            for prefix, value in (("### ", 3), ("## ", 2), ("# ", 1)):
+                if first.startswith(prefix):
+                    level = value
+                    title = _strip_markup(_join([first[len(prefix):]] + block[1:]))
+                    break
+            if level:
+                entries.append((level, title, page + int(height // TEXT_HEIGHT_MM)))
+            height += _block_height_mm(block, path.parent)
+    return entries
+
+
+def _strip_markup(text: str) -> str:
+    """Убирает **жирный** и *курсив* — в содержании нужен чистый текст."""
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"\*([^*]+)\*", r"\1", text)
+    return text.strip()
 
 
 def estimate_pages(files: list[Path]) -> float:
@@ -577,8 +682,9 @@ def main() -> int:
     print(f"\nГотовый файл: {output}")
     print(f"Оценка объёма: {pages:.1f} стр. "
           f"(A4, Times New Roman 14 пт, полуторный интервал, поля 30/15/20/20)")
-    print("Содержание: откройте файл в Word и обновите поле (правая кнопка → "
-          "«Обновить поле»).")
+    print("\nСодержание (номера страниц рассчитаны при сборке):")
+    for level, title, page in heading_pages(files):
+        print(f"  {'    ' * (level - 1)}{title} … {page}")
     return 0
 
 
