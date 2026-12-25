@@ -53,6 +53,7 @@ BUILD_DIR = ROOT / "build"
 FONT_NAME = "Times New Roman"
 FONT_SIZE = Pt(14)
 TABLE_FONT_SIZE = Pt(12)
+BODY_FONT_SIZE = Pt(14)   # размер основного текста — для форм с подписями
 INDENT_MM = Mm(12.5)  # абзацный отступ 1,25 см
 
 # рисунок: ![](путь), ![80](путь) или ![](80)(путь) — число задаёт ширину в мм
@@ -61,6 +62,7 @@ IMAGE_RE = re.compile(
     r"\((?P<path>[^)]+)\)\s*$"
 )
 NO_BREAK_MARKER = "<!-- без разрыва -->"
+FORM_MARKER = "[[БЕЗ РАМОК]]"   # таблица без границ — формы с подписями
 DEFAULT_IMAGE_WIDTH_MM = 115.0  # ширина рисунка по умолчанию
 
 
@@ -243,25 +245,46 @@ def _column_widths_mm(rows):
     return [min_width + free * w / total for w in weights]
 
 
-def _add_table(doc, rows):
+def _remove_borders(table):
+    """Убирает все границы таблицы — нужно для форм с подписями."""
+    tbl_pr = table._tbl.tblPr
+    borders = OxmlElement("w:tblBorders")
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        element = OxmlElement(f"w:{edge}")
+        element.set(qn("w:val"), "none")
+        element.set(qn("w:sz"), "0")
+        borders.append(element)
+    tbl_pr.append(borders)
+
+
+def _add_table(doc, rows, borderless=False):
     table = doc.add_table(rows=0, cols=len(rows[0]))
-    table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
     table.autofit = False
+    if borderless:
+        _remove_borders(table)
+    else:
+        table.style = "Table Grid"
     widths = _column_widths_mm(rows)
+    size = BODY_FONT_SIZE if borderless else TABLE_FONT_SIZE
     for index, row_cells in enumerate(rows):
         cells = table.add_row().cells
         for col, (cell, value) in enumerate(zip(cells, row_cells)):
             cell.width = Mm(widths[min(col, len(widths) - 1)])
             paragraph = cell.paragraphs[0]
             paragraph.text = ""
-            paragraph.paragraph_format.line_spacing = 1.0
-            paragraph.paragraph_format.space_before = Pt(2)
-            paragraph.paragraph_format.space_after = Pt(2)
-            paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            _add_rich_text(paragraph, value, size=TABLE_FONT_SIZE, bold=(index == 0))
+            paragraph.paragraph_format.line_spacing = 1.5 if borderless else 1.0
+            paragraph.paragraph_format.space_before = Pt(0 if borderless else 2)
+            paragraph.paragraph_format.space_after = Pt(0 if borderless else 2)
+            paragraph.paragraph_format.first_line_indent = Mm(0)
+            paragraph.alignment = (WD_ALIGN_PARAGRAPH.CENTER if borderless
+                                   else WD_ALIGN_PARAGRAPH.LEFT)
+            _add_rich_text(paragraph, value, size=size,
+                           bold=(index == 0 and not borderless))
     spacer = doc.add_paragraph()
     spacer.paragraph_format.line_spacing = 1.5
+    if borderless:
+        spacer.paragraph_format.space_after = Pt(0)
 
 
 def _image_width_mm(match) -> float:
@@ -331,6 +354,12 @@ def render_markdown(doc, text: str, base_dir: Path):
 
         if first == "[[СОДЕРЖАНИЕ]]":
             _add_toc(doc)
+            continue
+
+        if first == FORM_MARKER:
+            rows = _parse_table(block[1:])
+            if rows:
+                _add_table(doc, rows, borderless=True)
             continue
 
         if first.startswith("|"):
@@ -470,6 +499,8 @@ def _block_height_mm(block, base_dir: Path) -> float:
 
     if first == "[[СОДЕРЖАНИЕ]]":
         return 12 * LINE_HEIGHT_MM          # примерный объём содержания
+    if first == FORM_MARKER:
+        return _table_height_mm(_parse_table(block[1:])) * 1.4
     if first.startswith("|"):
         return _table_height_mm(_parse_table(block))
     if (match := IMAGE_RE.match(first)):
